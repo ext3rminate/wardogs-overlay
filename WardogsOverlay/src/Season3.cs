@@ -22,7 +22,7 @@ static class Season3
     const string Season2Date = "2026-10-15";
 
     /// <summary>Поправка из заметок к патчу: поле предмета было From, стало To.</summary>
-    sealed record Fix(string Slug, string Field, double From, double To);
+    sealed record Fix(string Slug, string Field, double From, double To, string? Role = null);
 
     static readonly Fix[] Fixes =
     [
@@ -34,15 +34,15 @@ static class Season3
         new("ah-6m-miniguns", "price", 12000, 10480),
         new("havoc", "price", 28000, 26000),
         // Открытие.
-        new("molotov-cocktail", "unlock/cash", 25000, 12500),
-        new("molotov-cocktail", "unlock/level", 13, 8),
-        new("c4-charge", "unlock/level", 4, 5),
-        new("large-hammer", "unlock/level", 8, 14),
-        new("9k333-verba", "unlock/level", 14, 8),
-        new("amr-50", "unlock/level", 35, 41),
+        new("molotov-cocktail", "unlock/cash", 25000, 12500, "Infantry"),
+        new("molotov-cocktail", "unlock/level", 13, 8, "Infantry"),
+        new("c4-charge", "unlock/level", 4, 5, "Infantry"),
+        new("large-hammer", "unlock/level", 8, 14, "Support"),
+        new("9k333-verba", "unlock/level", 14, 8, "Support"),
+        new("amr-50", "unlock/level", 35, 41, "Recon"),
         // Танки в ветке водителя: «уровни 20–35 → 35–50».
-        new("t-72b3", "unlock/level", 20, 35),
-        new("l2a6", "unlock/level", 35, 50),
+        new("t-72b3", "unlock/level", 20, 35, "Driver"),
+        new("l2a6", "unlock/level", 35, 50, "Driver"),
         // Веса.
         new("amp-9-20-rnd-magazine", "mass", 1, 0.3),
         new("improvised-explosive-device", "mass", 1.5, 2.7),
@@ -68,11 +68,12 @@ static class Season3
 
     /// <summary>База снята до Сезона 3 (MetaForge ещё не обновился).</summary>
     public static bool IsBefore(GameData gd) =>
-        gd.PatchBuild == Season2Build || gd.PatchBuild.Length == 0 && string.CompareOrdinal(gd.Version, "2026-11-11") < 0;
+        !gd.FromPatchNotes && (gd.PatchBuild == Season2Build ||
+            string.CompareOrdinal(gd.Version, Date) < 0 && (gd.PatchBuild.Length == 0 || gd.PatchDate.Length > 0 && string.CompareOrdinal(gd.PatchDate, Date) < 0));
 
     public static void Apply(GameData gd)
     {
-        if (!IsBefore(gd)) return;
+        bool oldCatalogue = gd.Version.Length == 0 ? IsBefore(gd) : string.CompareOrdinal(gd.Version, Date) < 0;
         var patch = new List<PatchItem>();
         PatchItem Entry(string id, string name, string tab, bool removed = false)
         {
@@ -83,8 +84,30 @@ static class Season3
         static bool Same(double a, double b) => Math.Abs(a - b) < 1e-6;
         static string Fmt(double v) => v.ToString("0.###", CultureInfo.InvariantCulture);
 
+        static Unlock? CorrectTrack(Unlock? unlock, Fix fix)
+        {
+            if (unlock == null) return null;
+            Unlock Change(Unlock track)
+            {
+                if (track.Role != fix.Role) return track;
+                return fix.Field == "unlock/level"
+                    ? Same(track.Level, fix.From) ? track with { Level = (int)fix.To } : track
+                    : Same(track.Cash, fix.From) ? track with { Cash = (int)fix.To } : track;
+            }
+
+            var main = Change(unlock);
+            var alternatives = unlock.Also.Select(Change).ToArray();
+            return alternatives.SequenceEqual(unlock.Also) ? main : main with { Also = alternatives };
+        }
+
         foreach (var f in Fixes)
         {
+            // A newer change log may explicitly restore an old value. Preserve that change.
+            if (string.CompareOrdinal(gd.PatchDate, Date) > 0 && gd.Patch.Any(p =>
+                (p.Id == f.Slug || gd.Items.Any(i => i.Slug == f.Slug && i.Id == p.Id)) &&
+                p.Changes.Any(c => c.Source != "patch-notes" && string.Join("/", c.Path) == f.Field)))
+                continue;
+
             var items = gd.Items.Where(i => i.Slug == f.Slug).ToList();
             var weapon = gd.Weapons.FirstOrDefault(w => w.Slug == f.Slug);
             bool applied = false;
@@ -93,10 +116,17 @@ static class Season3
                 switch (f.Field)
                 {
                     case "price" when it.Price is int p && Same(p, f.From): it.Price = (int)f.To; applied = true; break;
-                    case "unlock/level" when it.Unlock is { } u && Same(u.Level, f.From): it.Unlock = u with { Level = (int)f.To }; applied = true; break;
-                    case "unlock/cash" when it.Unlock is { } u && Same(u.Cash, f.From): it.Unlock = u with { Cash = (int)f.To }; applied = true; break;
+                    case "unlock/level" or "unlock/cash":
+                        var corrected = CorrectTrack(it.Unlock, f);
+                        applied |= !ReferenceEquals(corrected, it.Unlock);
+                        it.Unlock = corrected;
+                        break;
                     case "mass" when it.Weight is double m && Same(m, f.From): it.Weight = f.To; applied = true; break;
-                    case "inVendor" when it.InVendor && f.To == 0: it.InVendor = false; applied = true; break;
+                    case "inVendor" when oldCatalogue && it.InVendor:
+                        it.InVendor = false;
+                        if (gd.Attachments.TryGetValue(it.Slug, out var attachment)) attachment.InVendor = false;
+                        applied = true;
+                        break;
                 }
             }
             if (weapon != null)
@@ -104,10 +134,13 @@ static class Season3
                 switch (f.Field)
                 {
                     case "price" when Same(weapon.Price, f.From): weapon.Price = (int)f.To; applied = true; break;
-                    case "unlock/level" when weapon.Unlock is { } u && Same(u.Level, f.From): weapon.Unlock = u with { Level = (int)f.To }; applied = true; break;
-                    case "unlock/cash" when weapon.Unlock is { } u && Same(u.Cash, f.From): weapon.Unlock = u with { Cash = (int)f.To }; applied = true; break;
+                    case "unlock/level" or "unlock/cash":
+                        var corrected = CorrectTrack(weapon.Unlock, f);
+                        applied |= !ReferenceEquals(corrected, weapon.Unlock);
+                        weapon.Unlock = corrected;
+                        break;
                     case "muzzleVelocity" when weapon.Velocity is int v && Same(v, f.From): weapon.Velocity = (int)f.To; applied = true; break;
-                    case "inVendor" when weapon.InVendor && f.To == 0: weapon.InVendor = false; applied = true; break;
+                    case "inVendor" when oldCatalogue && weapon.InVendor: weapon.InVendor = false; applied = true; break;
                 }
             }
             if (!applied) continue;
@@ -117,14 +150,37 @@ static class Season3
         }
 
         foreach (var (slug, role, level) in ExtraTracks)
-            foreach (var it in gd.Items.Where(i => i.Slug == slug && i.Unlock != null && i.Unlock.Tracks.All(t => t.Role != role)))
+        {
+            int driverLevel = (int)Fixes.First(f => f.Slug == slug && f.Field == "unlock/level").To;
+            Unlock? AddTrack(Unlock? unlock)
             {
-                it.Unlock = it.Unlock! with { Also = [.. it.Unlock.Also, new Unlock(role, level, 0)] };
-                Entry(it.Id, it.Name, it.Tab).Changes.Add(new PatchChange("patch-notes", ["unlock", "also"], "—", $"{L.Role(role)} {level}"));
+                if (unlock == null || unlock.Tracks.Any(t => t.Role == role) ||
+                    (!oldCatalogue && !unlock.Tracks.Any(t => t.Role == "Driver" && t.Level == driverLevel)))
+                    return unlock;
+
+                return unlock with { Also = [.. unlock.Also, new Unlock(role, level, 0)] };
             }
 
+            foreach (var it in gd.Items.Where(i => i.Slug == slug))
+            {
+                var updated = AddTrack(it.Unlock);
+                if (ReferenceEquals(updated, it.Unlock)) continue;
+                it.Unlock = updated;
+                Entry(it.Id, it.Name, it.Tab).Changes.Add(new PatchChange("patch-notes", ["unlock", "also"], "—", $"{L.Role(role)} {level}"));
+            }
+            foreach (var weapon in gd.Weapons.Where(w => w.Slug == slug))
+            {
+                var updated = AddTrack(weapon.Unlock);
+                if (ReferenceEquals(updated, weapon.Unlock)) continue;
+                weapon.Unlock = updated;
+                var entry = Entry(weapon.Id, weapon.Name, "weapons");
+                if (!entry.Changes.Any(c => c.Path.SequenceEqual(["unlock", "also"])))
+                    entry.Changes.Add(new PatchChange("patch-notes", ["unlock", "also"], "—", $"{L.Role(role)} {level}"));
+            }
+        }
+
         // Мульти-трековые открытия: точных уровней по ролям в заметках нет — только помечаем.
-        foreach (var it in gd.Items.Where(i => i.Unlock is { Level: > 0, Role: not (null or "None"), Note: null }))
+        foreach (var it in gd.Items.Where(i => oldCatalogue && i.Unlock is { Level: > 0, Role: not (null or "None"), Note: null, Also.Length: 0 }))
         {
             bool anyRole = it.Tab == "armor" && it.Slug.StartsWith("level-", StringComparison.Ordinal)
                            || it.Tab == "storage" && (it.Name.Contains("Backpack", StringComparison.OrdinalIgnoreCase) || it.Name.Contains("Tac Vest", StringComparison.OrdinalIgnoreCase))
@@ -147,18 +203,28 @@ static class Season3
 
         if (patch.Count == 0) return;
         gd.FromPatchNotes = true;
-        gd.PatchTitle = Title;
-        gd.PatchDate = Date;
-        gd.PatchBuild = Build;
-        gd.PatchPreviousDate = Season2Date;
-        gd.Patch.Clear();
-        gd.Patch.AddRange(patch);
+        if (string.CompareOrdinal(gd.PatchDate, Date) < 0)
+        {
+            gd.PatchTitle = Title;
+            gd.PatchDate = Date;
+            gd.PatchBuild = Build;
+            gd.PatchPreviousDate = Season2Date;
+            gd.Patch.Clear();
+        }
+
+        foreach (var correction in patch)
+        {
+            var existing = gd.Patch.FirstOrDefault(p => p.Id == correction.Id);
+            if (existing == null) gd.Patch.Add(correction);
+            else foreach (var change in correction.Changes)
+                if (!existing.Changes.Contains(change)) existing.Changes.Add(change);
+        }
     }
 
     /// <summary>Что в Сезоне 3 поменяли у этой пушки, но без чисел в заметках, — честно предупреждаем.</summary>
     public static string? PendingNote(GameData gd, Weapon w)
     {
-        if (!gd.FromPatchNotes) return null;
+        if (gd.BallisticsSeason is int season ? season >= 3 : !gd.FromPatchNotes && !IsBefore(gd)) return null;
         if (w.Sub == "Marksman Rifle")
             return L.T("В Сезоне 3 урон DMR подняли (тело без брони — 2 выстрела, голова без шлема — 1), точные числа ещё не опубликованы — расчёт по Сезону 2.",
                        "Season 3 raised DMR damage (2 body shots without armour, 1 headshot without a helmet); exact values aren't published yet — figures are from Season 2.");
@@ -182,14 +248,17 @@ static class Season3
     /// <summary>Нельзя купить в режиме Limited.</summary>
     public static bool LimitedExcludes(DbItem i)
     {
-        if (i.Tab == "ammunition" && i.RoundType is { } rt && (rt.Contains("(HP)") || rt.Contains("(AP)"))) return true;
+        string round = i.RoundType ?? i.Name;
+        if (i.Tab == "ammunition" && (round.Contains("(HP)", StringComparison.OrdinalIgnoreCase) || round.Contains("(AP)", StringComparison.OrdinalIgnoreCase))) return true;
         if (i.Tab == "armor" && (i.Slug.StartsWith("level-3-", StringComparison.Ordinal) || i.Slug.StartsWith("level-4-", StringComparison.Ordinal))) return true;
-        if (i.Slug.StartsWith("at-mine", StringComparison.Ordinal) || i.Slug.Contains("ciws") || i.Slug.StartsWith("stingray", StringComparison.Ordinal) ||
-            i.Slug.StartsWith("mg-nest", StringComparison.Ordinal) || i.Slug.StartsWith("drill-rig", StringComparison.Ordinal)) return true;
-        // Ударная техника: с вооружением в названии («Kodiak [M249]», кроме «[Pickup]»), танки, вертолёт Havoc, ЗСУ, САУ.
-        if (i.Tab == "vehicles")
-            return i.Name.Contains('[') && !i.Name.Contains("[Pickup]") ||
-                   i.Slug is "t-72b3" or "l2a6" or "havoc" or "flakpanzer-gepard" or "sph-2";
-        return false;
+        return LimitedExcludes(i.Slug) ||
+               i.Tab == "vehicles" && i.Name.Contains('[') && !i.Name.Contains("[Pickup]", StringComparison.OrdinalIgnoreCase);
+    }
+
+    public static bool LimitedExcludes(string slug)
+    {
+        if (slug.StartsWith("at-mine", StringComparison.Ordinal) || slug.Contains("ciws") || slug.StartsWith("stingray", StringComparison.Ordinal) ||
+            slug.StartsWith("mg-nest", StringComparison.Ordinal) || slug.StartsWith("drill-rig", StringComparison.Ordinal)) return true;
+        return slug is "t-72b3" or "l2a6" or "havoc" or "flakpanzer-gepard" or "sph-2";
     }
 }

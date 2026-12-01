@@ -12,6 +12,9 @@ sealed record Unlock(string? Role, int Level, int Cash)
 {
     /// <summary>Другие ветки, в которых открывается тот же предмет.</summary>
     public Unlock[] Also { get; init; } = [];
+    // Zero from MetaForge can be the actual fee. Only inherit when the fee was omitted.
+    public bool CashSpecified { get; init; } = Cash != 0;
+    public int CashFor(Unlock track) => track.CashSpecified ? track.Cash : Cash;
     /// <summary>Пометка для показа: открытие поменялось, а точных уровней в данных ещё нет.</summary>
     public (string Ru, string En)? Note { get; init; }
     /// <summary>Все ветки открытия: основная и остальные.</summary>
@@ -73,7 +76,7 @@ sealed class Attachment
     public string? StateNote { get; set; }
     public Unlock? Unlock { get; init; }
     /// <summary>Продаётся у продавца (заводские детали и тестовые предметы — нет).</summary>
-    public bool InVendor { get; init; }
+    public bool InVendor { get; set; }
     /// <summary>Цена на ценнике в игре: у магазинов — вместе с обычными патронами.</summary>
     public int ShopPrice { get => shopPrice ?? Price; set => shopPrice = value; }
     int? shopPrice;
@@ -178,6 +181,7 @@ sealed class GameData
     /// <summary>Множители урона по зонам для каждого класса оружия («Assault Rifle» → голова, грудь…). Общие с Weapon.Hit.</summary>
     public Dictionary<string, Dictionary<string, double>> Hitboxes { get; } = [];
     public string Version { get; private set; } = "";
+    public int? BallisticsSeason { get; private set; }
 
     public static bool IsDownloaded => Files.All(f => File.Exists(JsonPath(f)));
 
@@ -417,6 +421,7 @@ sealed class GameData
             }
         }
 
+        gd.BallisticsSeason = (int?)Num(bal.RootElement, "season");
         ReadBallistics(bal.RootElement, gd, weaponsBySlug);
         ReadChangelog(gd, staged);
         ReadNews(gd, staged);
@@ -571,26 +576,34 @@ sealed class GameData
     internal static Unlock? ReadUnlock(JsonElement it)
     {
         var list = new List<Unlock>();
-        void One(JsonElement u)
+        void One(JsonElement u, int? sharedCash = null)
         {
+            if (u.ValueKind == JsonValueKind.Array)
+            {
+                foreach (var m in u.EnumerateArray()) One(m, sharedCash);
+                return;
+            }
             if (u.ValueKind != JsonValueKind.Object) return;
-            if (Num(u, "level") is not null || Str(u, "role") is not null || Num(u, "cash") is not null)
-                list.Add(new Unlock(Str(u, "role") ?? Str(u, "track"), (int)(Num(u, "level") ?? 0), (int)(Num(u, "cash") ?? 0)));
-            foreach (var key in new[] { "tracks", "alternatives", "also", "roles" })
-                if (u.TryGetProperty(key, out var more) && more.ValueKind == JsonValueKind.Array)
-                    foreach (var m in more.EnumerateArray()) One(m);
+
+            string? role = Str(u, "role") ?? Str(u, "track");
+            var level = (int?)Num(u, "level");
+            var cash = (int?)Num(u, "cash");
+            var nested = new[] { "tracks", "alternatives", "also", "roles" }
+                .Where(key => u.TryGetProperty(key, out var more) && more.ValueKind == JsonValueKind.Array)
+                .Select(u.GetProperty).ToArray();
+            if (level != null || role != null || (cash != null && nested.Length == 0))
+                list.Add(new Unlock(role, level ?? 0, cash ?? sharedCash ?? 0) { CashSpecified = cash != null || sharedCash != null });
+            foreach (var more in nested) One(more, role == null && level == null ? cash ?? sharedCash : sharedCash);
         }
+
         foreach (var key in new[] { "unlock", "unlocks" })
-        {
-            if (!it.TryGetProperty(key, out var u)) continue;
-            if (u.ValueKind == JsonValueKind.Array) foreach (var x in u.EnumerateArray()) One(x);
-            else One(u);
-        }
+            if (it.TryGetProperty(key, out var u)) One(u);
         if (list.Count == 0) return null;
-        // Основная — первая ветка с ролью (у неё цена открытия, которую знала программа до Сезона 3), одинаковые не дублируем.
-        var tracks = list.DistinctBy(t => (t.Role, t.Level)).ToList();
-        var main = tracks.FirstOrDefault(t => t.Role is not (null or "None") && t.Level > 0) ?? tracks[0];
-        return main with { Also = tracks.Where(t => t != main && t.Role is not (null or "None") && t.Level > 0).ToArray() };
+
+        var tracks = list.GroupBy(t => (t.Role, t.Level))
+            .Select(g => g.FirstOrDefault(t => t.CashSpecified) ?? g.First()).ToList();
+        var main = tracks.FirstOrDefault(t => t.Role is not (null or "" or "None") && (t.Level > 0 || t.CashSpecified)) ?? tracks[0];
+        return main with { Also = tracks.Where(t => t != main).ToArray() };
     }
 
     static void ReadMods(JsonElement el, List<Mod> into)

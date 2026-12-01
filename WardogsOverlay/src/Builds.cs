@@ -152,6 +152,7 @@ static class Builds
     {
         public int Budget { get; init; }
         public int ArmourLevel { get; init; }      // 0 — без брони, иначе бронежилет и шлем этого уровня
+        public bool LimitedMode { get; init; }
         public int EnemyArmour { get; init; } = 2; // для оценки времени убийства
         public SightBand Sight { get; init; }
         public string? WeaponClass { get; init; }  // null — любой
@@ -179,12 +180,14 @@ static class Builds
     public static bool Unlocked(Unlock? u, Dictionary<string, int>? levels) =>
         levels == null || u == null || u.Tracks.Any(t => TrackOpen(t, levels));
 
-    static bool TrackOpen(Unlock t, Dictionary<string, int> levels) =>
-        t.Level <= 0 || t.Role == null || t.Role == "None" || (levels.TryGetValue(t.Role, out var lvl) && lvl >= t.Level);
+    static int LevelsNeeded(Unlock track, Dictionary<string, int> levels) =>
+        track.Role is null or "" or "None" ? 0 : Math.Max(0, track.Level - levels.GetValueOrDefault(track.Role, 1));
+
+    static bool TrackOpen(Unlock track, Dictionary<string, int> levels) => LevelsNeeded(track, levels) == 0;
 
     /// <summary>Ветка, в которой до открытия меньше всего уровней (при равенстве — основная).</summary>
     public static Unlock NearestTrack(Unlock u, Dictionary<string, int> levels) =>
-        u.Tracks.OrderBy(t => t.Role is null or "None" ? 0 : Math.Max(0, t.Level - levels.GetValueOrDefault(t.Role, 1))).First();
+        u.Tracks.MinBy(t => LevelsNeeded(t, levels))!;
 
     static bool InBand(Attachment s, SightBand band)
     {
@@ -205,6 +208,13 @@ static class Builds
     /// </summary>
     public static List<Loadout> BestLoadouts(GameData data, LoadoutRequest r, int count = 5)
     {
+        if (r.LimitedMode && r.ArmourLevel > Season3.LimitedMaxArmour) return [];
+        var excluded = r.LimitedMode
+            ? data.Items.Where(Season3.LimitedExcludes).Select(i => i.Slug).ToHashSet()
+            : new HashSet<string>();
+        bool Allowed(string slug) => !r.LimitedMode || (!excluded.Contains(slug) && !Season3.LimitedExcludes(slug));
+        bool AllowedAttachment(Attachment a) => Allowed(a.Slug) && Unlocked(a.Unlock, r.Levels);
+
         DbItem? armour = null, helmet = null;
         if (r.ArmourLevel > 0)
         {
@@ -223,23 +233,23 @@ static class Builds
             if (r.WeaponClass != null && w.Sub != r.WeaponClass) continue;
             // Без явного выбора — только основное оружие: пистолет идёт вторым слотом, лук и гранатомёт — особые.
             if (r.WeaponClass == null && w.Sub is "Pistol" or "Bow" or "Launcher" or "Other") continue;
-            if (!Unlocked(w.Unlock, r.Levels)) continue;
+            if (!Allowed(w.Slug) || !Unlocked(w.Unlock, r.Levels)) continue;
             int left = left0 - w.Price;
 
             var keep = new List<Attachment>();
             if (r.Sight != SightBand.None)
             {
                 var sight = ForSlot(data, w, "Sight")
-                    .Where(s => InBand(s, r.Sight) && s.ShopPrice <= left && Unlocked(s.Unlock, r.Levels))
+                    .Where(s => InBand(s, r.Sight) && s.ShopPrice <= left && AllowedAttachment(s))
                     .OrderByDescending(s => Stats.Score(Stats.Compute(w, [s]), priority)).FirstOrDefault();
                 if (sight == null) continue; // нужен прицел, а подходящего нет или не хватает денег
                 keep.Add(sight);
             }
 
-            var best = BestWithFilter(data, w, keep, priority, left, a => Unlocked(a.Unlock, r.Levels));
+            var best = BestWithFilter(data, w, keep, priority, left, AllowedAttachment);
             var atts = best?.Atts ?? keep;
             var stats = Stats.Compute(w, atts);
-            var ttk = Combat.TtkChest(data, w, r.EnemyArmour);
+            var ttk = Combat.TtkChest(data, w, Season3.LimitArmour(r.EnemyArmour, r.LimitedMode));
             list.Add(new Loadout
             {
                 Weapon = w, Atts = atts, Armour = armour, Helmet = helmet, Stats = stats,

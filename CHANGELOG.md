@@ -2,6 +2,13 @@
 
 ## English
 
+### 1.3.1 — 2026-12-01
+
+- Apply missing Season 3 corrections to mixed MetaForge data while preserving newer values and patch notes.
+- Use all unlock tracks and their fees in filters, Progression, Goal and purchase attribution.
+- Keep Limited mode in sync across pages and enforce its catalogue restrictions in Budget loadout and purchase attribution.
+- Recognize discounted purchases by name or icon when their price also matches another product.
+
 ### 1.3.0 — 2026-11-12
 
 Season 3 (game update 0.3.0).
@@ -78,6 +85,13 @@ Season 3 (game update 0.3.0).
 ---
 
 ## Русский
+
+### 1.3.1 — 2026-12-01
+
+- Недостающие поправки Сезона 3 применяются к смешанным данным MetaForge с сохранением более свежих значений и журнала патча.
+- Фильтры, «Прогресс», «Цель» и распознавание покупок учитывают все ветки и стоимость открытия в каждой из них.
+- Переключатель Limited синхронизирован между разделами. Подбор и распознавание покупок учитывают ограничения каталога.
+- Покупка со скидкой распознаётся по названию или иконке, даже если потраченная сумма совпала с ценой другого товара.
 
 ### 1.3.0 — 2026-11-12
 

@@ -17,6 +17,8 @@ sealed class DatabaseForm : Form
     readonly Control?[] pages = new Control?[Keys.Length];
     static readonly string[] Keys = ["weapons", "attachments", "armour", "ammo", "combat", "progress", "loadout", "economy", "patch"];
     Action? economyRefresh;
+    Action<bool>? syncLoadoutLimited;
+    Action<bool>? syncCombatLimited;
 
     float D => DeviceDpi / 96f;
     int Sc(float px) => (int)Math.Round(px * D);
@@ -73,6 +75,7 @@ sealed class DatabaseForm : Form
         rail.SelectedIndex = start;
         ShowPage(start);
         economy.Changed += OnEconomy;
+        if (settings != null) settings.Changed += OnSettingsChanged;
         DpiChanged += (_, _) => BeginInvoke(RebuildForDpi);
     }
 
@@ -81,6 +84,8 @@ sealed class DatabaseForm : Form
         if (IsDisposed) return;
         SuspendLayout();
         economyRefresh = null;
+        syncLoadoutLimited = null;
+        syncCombatLimited = null;
         host.Controls.Clear();
         for (int i = 0; i < pages.Length; i++)
         {
@@ -103,9 +108,22 @@ sealed class DatabaseForm : Form
 
     void OnEconomy() { if (IsHandleCreated && !IsDisposed) BeginInvoke(() => economyRefresh?.Invoke()); }
 
+    void OnSettingsChanged()
+    {
+        if (settings == null || !IsHandleCreated || IsDisposed) return;
+        BeginInvoke(() =>
+        {
+            if (IsDisposed) return;
+            syncLoadoutLimited?.Invoke(settings.LimitedMode);
+            syncCombatLimited?.Invoke(settings.LimitedMode);
+            economyRefresh?.Invoke();
+        });
+    }
+
     protected override void OnFormClosed(FormClosedEventArgs e)
     {
         economy.Changed -= OnEconomy;
+        if (settings != null) settings.Changed -= OnSettingsChanged;
         base.OnFormClosed(e);
     }
 
@@ -628,7 +646,7 @@ sealed class DatabaseForm : Form
         // С Сезона 3 предмет может открываться в нескольких ветках — показываем его в каждой, со своим уровнем.
         var items = data.Items.Where(i => i.Unlock != null)
             .SelectMany(i => i.Unlock!.Tracks.Where(t => t.Level > 0 && t.Role is { } r && r != "None").Select(t => (Item: i, Track: t)))
-            .DistinctBy(x => (x.Item.Id, x.Track.Role)).ToList();
+            .OrderBy(x => x.Track.Level).DistinctBy(x => (x.Item.Id, x.Track.Role)).ToList();
         var chips = new ChipBar { Dock = DockStyle.Top, Items = L.Roles.Select(L.Role).ToArray() };
         // У каждой роли свой уровень (карьера и классы качаются независимо) — храним и показываем по роли.
         var levels = settings?.RoleLevels ?? [];
@@ -709,7 +727,7 @@ sealed class DatabaseForm : Form
                     Theme.FillRound(g, Theme.Chip, sr, b.S(6));
                     Theme.Draw(g, sec, secF, Theme.Muted, sr, Theme.Align.Center);
                     // У дополнительной ветки цена открытия в данных может быть не указана — тогда берём основную.
-                    int cash = track.Cash > 0 ? track.Cash : it.Unlock!.Cash;
+                    int cash = it.Unlock!.CashFor(track);
                     Theme.Draw(g, cash > 0 ? L.Money(cash) : "—", costF, next ? Theme.Accent : Theme.Muted,
                                new RectangleF(x, ty, b.Width - x - b.S(20), b.S(24)), Theme.Align.Right);
                     ty += b.S(26);
@@ -721,7 +739,7 @@ sealed class DatabaseForm : Form
         {
             g.Clear(Theme.Bg);
             var next = rows.Where(r => r.Level > level && r.Level <= level + 5).SelectMany(r => r.Items.Select(x => (r.Level, i: x.Item, x.Track))).ToList();
-            int sum = next.Sum(n => n.Track.Cash > 0 ? n.Track.Cash : n.i.Unlock!.Cash);
+            int sum = next.Sum(n => n.i.Unlock!.CashFor(n.Track));
             float h = b.S(150 + 26 * Math.Min(next.Count, 8));
             var card = new RectangleF(b.S(16), 0, b.Width - b.S(16), h);
             Theme.FillRound(g, Theme.Panel, card, b.S(16));
@@ -843,7 +861,7 @@ sealed class DatabaseForm : Form
         var limLbl = Lbl(L.T("Режим Limited", "Limited mode"), 13, 500);
         limLbl.Anchor = AnchorStyles.Left;
         var limited = new Toggle { Size = new Size(Sc(44), Sc(26)), Anchor = AnchorStyles.Right, Checked = settings?.LimitedMode ?? false };
-        limited.CheckedChanged += (_, _) => { if (settings != null) { settings.LimitedMode = limited.Checked; settings.NotifyChanged(); } };
+        syncLoadoutLimited = value => limited.Checked = value;
         limRow.Controls.Add(limLbl, 0, 0);
         limRow.Controls.Add(limited, 1, 0);
         stack.Controls.Add(limRow);
@@ -877,7 +895,7 @@ sealed class DatabaseForm : Form
             {
                 Budget = digits.Length is > 0 and < 9 ? int.Parse(digits) : 0, ArmourLevel = armour.SelectedIndex, EnemyArmour = 2,
                 Sight = (Builds.SightBand)optic.SelectedIndex, Goal = (Builds.LoadoutGoal)goal.SelectedIndex,
-                WeaponClass = cls,
+                WeaponClass = cls, LimitedMode = limited.Checked,
                 Levels = only.Checked ? settings?.EffectiveLevels() : null,
             };
             LevelsHint();
@@ -887,7 +905,7 @@ sealed class DatabaseForm : Form
                     .Select(sl => data.Items.FirstOrDefault(i => i.Slug == sl))
                     .FirstOrDefault(i => i != null && !Builds.Unlocked(i.Unlock, req.Levels));
             bool noLimitedGear = limited.Checked && req.ArmourLevel > Season3.LimitedMaxArmour;
-            List<Builds.Loadout> list = lockedGear != null || noLimitedGear ? [] : Builds.BestLoadouts(data, req, 6);
+            List<Builds.Loadout> list = lockedGear != null ? [] : Builds.BestLoadouts(data, req, 6);
             results.SuspendLayout();
             ClearControls(results);
             int width = Math.Max(Sc(420), results.ClientSize.Width - Sc(36));
@@ -976,6 +994,11 @@ sealed class DatabaseForm : Form
             }
             results.ResumeLayout();
         }
+        limited.CheckedChanged += (_, _) =>
+        {
+            SetLimitedMode(limited.Checked);
+            Run();
+        };
         find.Click += (_, _) => Run();
         results.SizeChanged += (_, _) => { foreach (Control c in results.Controls) if (c is PaintBox) c.Width = Math.Max(Sc(420), results.ClientSize.Width - Sc(36)); };
 
@@ -988,6 +1011,13 @@ sealed class DatabaseForm : Form
             L.T("Пушка, прицел, обвесы и броня в заданную сумму. Магазин идёт с пушкой", "Weapon, optic, attachments and armour within a budget. Magazine comes with the weapon")));
         page.HandleCreated += (_, _) => BeginInvoke(Run);
         return page;
+    }
+
+    void SetLimitedMode(bool value)
+    {
+        if (settings == null || settings.LimitedMode == value) return;
+        settings.LimitedMode = value;
+        settings.NotifyChanged();
     }
 
     // ---------- экономика ----------
@@ -1125,7 +1155,10 @@ sealed class DatabaseForm : Form
         };
 
         // Цель: что хочется открыть и сколько ещё играть при твоём темпе.
-        var goals = data.Items.Where(i => i.Unlock is { Cash: > 0 }).OrderBy(i => i.Tab).ThenBy(i => i.Unlock!.Cash).ToList();
+        var goals = data.Items.Where(i => i.Unlock is { } u && u.Tracks.Any(t => u.CashFor(t) > 0))
+            .OrderBy(i => i.Tab).ThenBy(i => i.Unlock!.Cash).ToList();
+        Dictionary<string, int> GoalLevels() => settings?.EffectiveLevels() ?? L.Roles.ToDictionary(r => r, _ => 1);
+        int GoalCost(Unlock u) => u.CashFor(Builds.NearestTrack(u, GoalLevels()));
         DbItem? goal = goals.FirstOrDefault(i => i.Slug == settings?.GoalSlug);
         var goalPanel = new Panel { Dock = DockStyle.Fill, Margin = new Padding(Sc(7), 0, 0, 0), BackColor = Theme.Bg };
         var goalBox = new PaintBox { Dock = DockStyle.Fill };
@@ -1146,7 +1179,7 @@ sealed class DatabaseForm : Form
                 foreach (var it in tab)
                 {
                     var item = it;
-                    sub.DropDownItems.Add($"{L.Name(item)} — {L.Money(item.Unlock!.Cash)}", null, (_, _) =>
+                    sub.DropDownItems.Add($"{L.Name(item)} — {L.Money(GoalCost(item.Unlock!))}", null, (_, _) =>
                     {
                         goal = item;
                         if (settings != null) { settings.GoalSlug = item.Slug; settings.NotifyChanged(); }
@@ -1175,7 +1208,9 @@ sealed class DatabaseForm : Form
                 return;
             }
             var u = goal.Unlock!;
-            int cost = u.Cash;
+            var myLevels = GoalLevels();
+            var track = Builds.NearestTrack(u, myLevels);
+            int cost = u.CashFor(track);
             Theme.Draw(g, L.Name(goal), Theme.UiFont(16, 700), Theme.Text, new RectangleF(x, y, w, b.S(24)));
             y += b.S(28);
             Theme.Draw(g, L.T($"Открыть: {L.Money(cost)} · {L.TracksText(u)} ур.", $"Unlock: {L.Money(cost)} · {L.TracksText(u)}") +
@@ -1183,7 +1218,7 @@ sealed class DatabaseForm : Form
                        hintF, Theme.Muted, new RectangleF(x, y, w, b.S(20)));
             y += b.S(30);
             int balance = economy.LastBalance ?? 0;
-            double frac = Math.Clamp(balance / (double)cost, 0, 1);
+            double frac = cost <= 0 ? 1 : Math.Clamp(balance / (double)cost, 0, 1);
             var bar = new RectangleF(x, y, w, b.S(10));
             Theme.FillRound(g, Theme.Track, bar, b.S(5));
             if (frac > 0) Theme.FillRound(g, frac >= 1 ? Theme.Good : Theme.Accent, new RectangleF(x, y, Math.Max(b.S(10), w * (float)frac), b.S(10)), b.S(5));
@@ -1203,8 +1238,6 @@ sealed class DatabaseForm : Form
                 }
                 else lines.Add((L.T("Срок покажу, когда наберётся 10 минут истории заработка.", "Time estimate appears after 10 minutes of earnings history."), Theme.Faint));
             }
-            var myLevels = settings?.EffectiveLevels() ?? L.Roles.ToDictionary(r => r, _ => 1);
-            var track = Builds.NearestTrack(u, myLevels);
             if (Builds.Unlocked(u, myLevels)) lines.Add((L.T("Нужный уровень роли у тебя уже есть.", "You already have the role level it needs."), Theme.Faint));
             else lines.Add((L.T($"Ещё нужен уровень {track.Level} роли «{L.Role(track.Role)}».", $"Also needs {L.Role(track.Role)} level {track.Level}."), Theme.Faint));
             if (u.Note is { } note) lines.Add((L.T(note.Ru, note.En), Theme.Faint));
@@ -1287,8 +1320,9 @@ sealed class DatabaseForm : Form
         Segmented Seg(string[] items, int sel, int width) =>
             new() { Items = items, SelectedIndex = sel, Size = new Size(Sc(width), Sc(40)), Well = Theme.Panel, Margin = new Padding(0, Sc(4), Sc(18), 0) };
         string none = L.T("Нет", "None");
-        var segBody = Seg([none, "1", "2", "3", "4"], 2, 250);
-        var segHelmet = Seg([none, "1", "2", "3", "4"], 2, 250);
+        string[] armourChoices = [none, "1", "2", "3", "4"];
+        var segBody = Seg(armourChoices, 2, 250);
+        var segHelmet = Seg(armourChoices, 2, 250);
         var segDist = Seg(dists.Select(d => d + L.T(" м", " m")).ToArray(), 1, 400);
         var segZone = Seg(zones.Select(z => z.Item2).ToArray(), 2, 520);
 
@@ -1306,6 +1340,7 @@ sealed class DatabaseForm : Form
         Group(L.T("Куда попадаешь", "Hit zone"), segZone);
         var limited = new Toggle { Size = new Size(Sc(44), Sc(26)), Checked = settings?.LimitedMode ?? false, Margin = new Padding(0, Sc(10), Sc(18), 0) };
         Group(L.T("Режим Limited", "Limited mode"), limited);
+        syncCombatLimited = value => limited.Checked = value;
 
         // Три карточки патронов + совет.
         var cards = new PaintBox { Dock = DockStyle.Top, Height = Sc(200) };
@@ -1324,9 +1359,16 @@ sealed class DatabaseForm : Form
         {
             bool lim = limited.Checked;
             // В Limited броню и шлемы 3–4-го уровня не продают — у противника их не будет.
-            if (lim && segBody.SelectedIndex > Season3.LimitedMaxArmour) segBody.SelectedIndex = Season3.LimitedMaxArmour;
-            if (lim && segHelmet.SelectedIndex > Season3.LimitedMaxArmour) segHelmet.SelectedIndex = Season3.LimitedMaxArmour;
-            int body = segBody.SelectedIndex, helmet = segHelmet.SelectedIndex;
+            var choices = lim ? armourChoices[..(Season3.LimitedMaxArmour + 1)] : armourChoices;
+            if (segBody.Items.Length != choices.Length)
+            {
+                segBody.Items = choices;
+                segHelmet.Items = choices;
+            }
+            int body = Season3.LimitArmour(segBody.SelectedIndex, lim);
+            int helmet = Season3.LimitArmour(segHelmet.SelectedIndex, lim);
+            if (segBody.SelectedIndex != body) { segBody.SelectedIndex = body; return; }
+            if (segHelmet.SelectedIndex != helmet) { segHelmet.SelectedIndex = helmet; return; }
             double dist = dists[Math.Max(0, segDist.SelectedIndex)];
             string zone = zones[Math.Max(0, segZone.SelectedIndex)].Item1;
             pick.Text = L.Name(weapon) + "  ▾";
@@ -1406,7 +1448,7 @@ sealed class DatabaseForm : Form
         foreach (var s in new[] { segBody, segHelmet, segDist, segZone }) s.SelectedIndexChanged += (_, _) => Recalc();
         limited.CheckedChanged += (_, _) =>
         {
-            if (settings != null) { settings.LimitedMode = limited.Checked; settings.NotifyChanged(); }
+            SetLimitedMode(limited.Checked);
             Recalc();
         };
 
@@ -1541,7 +1583,7 @@ sealed class DatabaseForm : Form
                     foreach (var c in changes)
                     {
                         using (var pen = new Pen(Theme.LineSoft)) g.DrawLine(pen, x, y, x + cw, y);
-                        Theme.Draw(g, L.ChangeLabel(c), whatF, Theme.Muted, new RectangleF(x, y, cw * 0.55f, b.S(32)));
+                        Theme.Draw(g, L.ChangeLabel(c) + (c.Source == "patch-notes" ? " · S3" : ""), whatF, Theme.Muted, new RectangleF(x, y, cw * 0.55f, b.S(32)));
                         int v = Verdict(c);
                         var to = Val(c, c.To);
                         float toW = Theme.Measure(g, to, valF).Width + b.S(6);
@@ -1587,7 +1629,7 @@ sealed class DatabaseForm : Form
         var sub = data.Patch.Count == 0
             ? L.T("Журнал патчей ещё не скачан — «Обновить базу» в главном окне", "Patch log not downloaded yet — «Update data» in the main window")
             : $"{data.PatchTitle} · {data.PatchDate}" + (data.PatchBuild.Length > 0 ? $" · {data.PatchBuild}" : "") +
-              (data.FromPatchNotes ? L.T(" · по официальным заметкам, MetaForge ещё не обновился", " · from the official patch notes, MetaForge not updated yet") : "") +
+              (data.FromPatchNotes ? L.T(" · по официальным заметкам, есть поправки по заметкам Сезона 3", " · includes corrections from Season 3 patch notes") : "") +
               (data.Patch.Any(p => p.Removed) ? L.T($" · удалено: {data.Patch.Count(p => p.Removed)}", $" · removed: {data.Patch.Count(p => p.Removed)}") : "") +
               " · " + L.T("зелёным — выгоднее для тебя, красным — хуже", "green — better for you, red — worse");
         page.Controls.Add(Header(L.T("Патч", "Patch"), sub, search, counters));
